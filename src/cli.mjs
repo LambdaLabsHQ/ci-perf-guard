@@ -43,12 +43,31 @@ function ghJson(ghArgs) {
 }
 
 function fetchTargetSamples(target, { limit = 20, includeJobs = false } = {}) {
-  const raw = ghJson([
-    "run", "list",
-    "-R", target.repo,
-    "--limit", String(limit),
-    "--json", "databaseId,workflowName,event,status,conclusion,createdAt,updatedAt,headBranch,url",
-  ]);
+  const workflows = Array.isArray(target.workflows) && target.workflows.length > 0 ? target.workflows : [null];
+  const raw = [];
+  for (const wf of workflows) {
+    const ghArgs = [
+      "run", "list",
+      "-R", target.repo,
+      "--limit", String(limit),
+      "--json", "databaseId,workflowName,event,status,conclusion,createdAt,startedAt,updatedAt,headBranch,url",
+    ];
+    if (wf) ghArgs.push("-w", wf);
+    try {
+      raw.push(...ghJson(ghArgs));
+    } catch {
+      // Fallback to unfiltered run list if workflow name does not match a file/name filter.
+      if (wf) {
+        const all = ghJson([
+          "run", "list",
+          "-R", target.repo,
+          "--limit", String(limit * 2),
+          "--json", "databaseId,workflowName,event,status,conclusion,createdAt,startedAt,updatedAt,headBranch,url",
+        ]);
+        raw.push(...all.filter((r) => r.workflowName === wf));
+      }
+    }
+  }
   const samples = [];
   for (const r of raw) {
     if (r.status !== "completed") continue;
@@ -73,6 +92,7 @@ function fetchTargetSamples(target, { limit = 20, includeJobs = false } = {}) {
         head_branch: r.headBranch,
         conclusion: r.conclusion,
         created_at: r.createdAt,
+        run_started_at: r.startedAt || r.createdAt,
         updated_at: r.updatedAt,
         html_url: r.url,
       },
