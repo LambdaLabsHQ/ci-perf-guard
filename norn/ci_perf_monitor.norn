@@ -2,7 +2,8 @@
 //
 // - Discovers every repository declared on Pages via `norn 1 facts CiPerf.target`.
 // - Listens directly to GitHub `workflow_run.completed` events (0 API polling).
-// - Runs pure `scan` evaluation in Norn (0 Agent Runs while healthy).
+// - Runs pure `scan` evaluation in Norn (0 Agent Runs while healthy; target
+//   fact updates stream in via `Holds.changes` so `scan` stays strictly pure).
 // - Deduplicates bursts per root-cause key via `~each=Latest` and enforces
 //   post-run cooldown with `after(t.cooldown)->wait` so alerts never storm.
 open Std
@@ -12,13 +13,19 @@ let workflowRuns: Events.kind<CiPerf.workflowRun> = Events.kind("github", "workf
 
 each(Holds.kind("page", "CiPerf.target"), h => switch Holds.sample(h) {
 | Some(start) =>
-  Events.events(workflowRuns, ~source=start.repo)
-    ->map(e => e.data)
-    ->scan(CiPerf.initialState, (state, r) =>
-      switch Holds.sample(h) {
-      | Some(t) => CiPerf.stepRun(t, state, r)
-      | None => (state, None)
-      })
+  let updates = Holds.changes(h)
+  let runs = Events.events(workflowRuns, ~source=start.repo)->map(e => e.data)
+  updates->or(runs)
+    ->scan((start, CiPerf.initialState), (acc, item) => {
+      let (target, state) = acc
+      switch item {
+      | First(Some(nextTarget)) => ((nextTarget, state), None)
+      | First(None) => ((target, state), None)
+      | Second(r) =>
+        let (nextState, alert) = CiPerf.stepRun(target, state, r)
+        ((target, nextState), alert)
+      }
+    })
     ->forEach(~each=Latest, ~per=CiPerf.alertKey, alert =>
       switch Holds.sample(h) {
       | Some(t) =>

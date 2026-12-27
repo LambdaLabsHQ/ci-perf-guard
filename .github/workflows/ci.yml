@@ -51,5 +51,33 @@ jobs:
             const progSrc = fs.readFileSync("norn/ci_perf_monitor.norn", "utf8");
             const res = checkSource(progSrc, { host, std, manifests, libraries: { CiPerf: lib } });
             if (!res.ok) { console.error("ci_perf_monitor errors:", res.diagnostics); process.exit(1); }
-            console.log("Norn check passed: CiPerf + ci_perf_monitor");
+            const { compile } = await import("/tmp/norn/src/runtime/code.ts");
+            const { emptyLedger, evaluate, hold, holdKind, deliverEvent } = await import("/tmp/norn/src/runtime/ledger.ts");
+            const { text } = await import("/tmp/norn/src/runtime/value.ts");
+            const compiled = compile(res.program, { std: std.program, libraries: { CiPerf: lib.program } });
+            const ledger = emptyLedger(1000);
+            evaluate(compiled, ledger, 1000);
+            hold(ledger, holdKind("page", "CiPerf.target"), "p1", {
+              type: "record",
+              fields: {
+                repo: text("acme/api"), workflows: { type: "list", values: [text("CI")] }, tier: text("A"),
+                execBudgetSec: { type: "int", value: "60" }, queueBudgetSec: { type: "int", value: "180" },
+                minSamples: { type: "int", value: "2" }, windowSize: { type: "int", value: "10" },
+                stepFactorPct: { type: "int", value: "150" }, maxConsecutiveFailures: { type: "int", value: "3" },
+                cooldown: { type: "duration", value: String(72 * 3600 * 1000) },
+                poolRepo: text("acme/pool"), notes: text("Check cache"),
+              },
+            }, 2000);
+            let pass = evaluate(compiled, ledger, 2000);
+            const stream = { type: "source", kind: "stream", name: "Events.events", args: [{ type: "variant", name: "EventKind", args: [text("github"), text("workflow_run.completed")] }], labels: { source: text("acme/api") } };
+            let opened = 0;
+            for (const [idx, sec] of [[1, 40], [2, 45], [3, 90], [4, 95], [5, 100]]) {
+              const at = 2000 + idx * 1000;
+              deliverEvent(ledger, { app: "github", kind: "workflow_run.completed", source: "acme/api", id: `r${idx}`, data: { type: "record", fields: { workflow: text("CI"), conclusion: text("success"), branch: text("main"), defaultBranch: text("main"), url: text(`https://example.test/${idx}`), event: text("pull_request"), wallSec: { type: "int", value: String(sec) }, execSec: { type: "int", value: String(sec) }, queueSec: { type: "int", value: "0" } } } }, at, { matchSources: [stream] });
+              pass = evaluate(compiled, ledger, at);
+              if (pass.status === "failed") { console.error("Runtime eval failed:", pass); process.exit(1); }
+              opened += pass.opened.length;
+            }
+            if (opened !== 1) { console.error("Expected 1 single-flight alert, got", opened); process.exit(1); }
+            console.log("Norn typecheck + runtime simulation passed: CiPerf + ci_perf_monitor");
           '
