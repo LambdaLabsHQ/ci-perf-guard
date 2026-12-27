@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run unit tests
+        run: npm test
+      - name: Check Norn libraries with norn-lang/norn
+        run: |
+          git clone --depth 1 https://github.com/norn-lang/norn.git /tmp/norn
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { readInterface, readLibrary, checkSource } from "/tmp/norn/src/frontend/check/index.ts";
+            const host = readInterface(fs.readFileSync("/tmp/norn/hosts/reference.norn", "utf8"), "reference.norn");
+            if (!host.ok) { console.error(host.diagnostics); process.exit(1); }
+            const std = readLibrary(fs.readFileSync("/tmp/norn/std/std.norn", "utf8"), "std.norn", host);
+            if (!std.ok) { console.error(std.diagnostics); process.exit(1); }
+            const manifests = [{
+              app: "github",
+              events: [{
+                kind: "workflow_run.completed",
+                fields: [
+                  { name: "workflow", type: "string", required: true },
+                  { name: "conclusion", type: "string", required: true },
+                  { name: "branch", type: "string", required: true },
+                  { name: "defaultBranch", type: "string", required: true },
+                  { name: "url", type: "string", required: true },
+                  { name: "event", type: "string", required: false },
+                  { name: "wallSec", type: "int", required: false },
+                  { name: "execSec", type: "int", required: false },
+                  { name: "queueSec", type: "int", required: false }
+                ]
+              }]
+            }];
+            const libSrc = fs.readFileSync("norn/ci_perf.norn", "utf8");
+            const lib = readLibrary(libSrc, "ci_perf.norn", host, { name: "CiPerf", manifests });
+            if (!lib.ok) { console.error("CiPerf library errors:", lib.diagnostics); process.exit(1); }
+            const progSrc = fs.readFileSync("norn/ci_perf_monitor.norn", "utf8");
+            const res = checkSource(progSrc, { host, std, manifests, libraries: { CiPerf: lib } });
+            if (!res.ok) { console.error("ci_perf_monitor errors:", res.diagnostics); process.exit(1); }
+            console.log("Norn check passed: CiPerf + ci_perf_monitor");
+          '

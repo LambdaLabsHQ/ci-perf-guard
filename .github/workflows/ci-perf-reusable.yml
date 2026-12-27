@@ -1,0 +1,88 @@
+name: CI Perf Guard (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      workflow-name:
+        description: "Workflow name to audit (empty for all workflows)"
+        type: string
+        default: "CI"
+      tier:
+        description: "Priority tier (A or B)"
+        type: string
+        default: "A"
+      exec-budget-sec:
+        description: "Target active execution P50 budget in seconds"
+        type: number
+        default: 60
+      queue-budget-sec:
+        description: "Runner queue P90 threshold in seconds"
+        type: number
+        default: 180
+      window-size:
+        description: "Sliding window size"
+        type: number
+        default: 20
+      max-consecutive-failures:
+        description: "Consecutive default-branch failure threshold"
+        type: number
+        default: 3
+      include-jobs:
+        description: "Fetch per-job timings for exact queue/exec separation"
+        type: boolean
+        default: true
+      fail-on-breach:
+        description: "Exit non-zero when an actionable breach occurs"
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: LambdaLabsHQ/ci-perf-guard
+          ref: main
+          path: .ci-perf-guard
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Evaluate repository CI performance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          WORKFLOW_NAME: ${{ inputs.workflow-name }}
+          TIER: ${{ inputs.tier }}
+          EXEC_BUDGET_SEC: ${{ inputs.exec-budget-sec }}
+          QUEUE_BUDGET_SEC: ${{ inputs.queue-budget-sec }}
+          WINDOW_SIZE: ${{ inputs.window-size }}
+          MAX_FAILURES: ${{ inputs.max-consecutive-failures }}
+          INCLUDE_JOBS: ${{ inputs.include-jobs }}
+          FAIL_ON_BREACH: ${{ inputs.fail-on-breach }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const cfg = {
+              targets: [{
+                repo: process.env.TARGET_REPO,
+                defaultBranch: process.env.DEFAULT_BRANCH,
+                workflows: process.env.WORKFLOW_NAME ? [process.env.WORKFLOW_NAME] : [],
+                tier: process.env.TIER,
+                execBudgetSec: Number(process.env.EXEC_BUDGET_SEC),
+                queueBudgetSec: Number(process.env.QUEUE_BUDGET_SEC),
+                windowSize: Number(process.env.WINDOW_SIZE),
+                maxConsecutiveFailures: Number(process.env.MAX_FAILURES)
+              }]
+            };
+            fs.writeFileSync("/tmp/ci-perf-targets.json", JSON.stringify(cfg, null, 2));
+          '
+          ARGS="--config /tmp/ci-perf-targets.json --limit ${WINDOW_SIZE} --format md"
+          if [ "${INCLUDE_JOBS}" = "true" ]; then ARGS="${ARGS} --jobs"; fi
+          if [ "${FAIL_ON_BREACH}" = "true" ]; then ARGS="${ARGS} --fail-on-breach"; fi
+          node .ci-perf-guard/src/cli.mjs audit ${ARGS} | tee -a "${GITHUB_STEP_SUMMARY}"

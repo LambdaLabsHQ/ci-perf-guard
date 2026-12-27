@@ -1,0 +1,48 @@
+// Parameterized multi-repo CI/CD performance guard (`norn 1 run ci-perf`).
+//
+// - Discovers every repository declared on Pages via `norn 1 facts CiPerf.target`.
+// - Listens directly to GitHub `workflow_run.completed` events (0 API polling).
+// - Runs pure `scan` evaluation in Norn (0 Agent Runs while healthy).
+// - Deduplicates bursts per root-cause key via `~each=Latest` and enforces
+//   post-run cooldown with `after(t.cooldown)->wait` so alerts never storm.
+open Std
+needs CiPerf
+
+let workflowRuns: Events.kind<CiPerf.workflowRun> = Events.kind("github", "workflow_run.completed")
+
+each(Holds.kind("page", "CiPerf.target"), h => switch Holds.sample(h) {
+| Some(start) =>
+  Events.events(workflowRuns, ~source=start.repo)
+    ->map(e => e.data)
+    ->scan(CiPerf.initialState, (state, r) =>
+      switch Holds.sample(h) {
+      | Some(t) => CiPerf.stepRun(t, state, r)
+      | None => (state, None)
+      })
+    ->forEach(~each=Latest, ~per=CiPerf.alertKey, alert =>
+      switch Holds.sample(h) {
+      | Some(t) =>
+        let repo = CiPerf.dispatchRepo(t, alert)
+        let task = CiPerf.taskFor(t, alert)
+        if t.tier == "A" {
+          ignore(run(@auto(~repo=repo), task, ~by=8h)->wait)
+          ignore(after(t.cooldown)->wait)
+        } else {
+          // Tier B: only dispatch on failure streaks or severe execution regressions.
+          switch alert {
+          | FailureStreak(_) | PoolQueue(_) =>
+            ignore(run(@auto(~repo=repo), task, ~by=8h)->wait)
+            ignore(after(t.cooldown)->wait)
+          | RepoExec(x) =>
+            if x.medianSec >= (x.budgetSec * 2) {
+              ignore(run(@auto(~repo=repo), task, ~by=8h)->wait)
+              ignore(after(t.cooldown)->wait)
+            } else {
+              ()
+            }
+          }
+        }
+      | None => ()
+      })
+| None => ()
+})

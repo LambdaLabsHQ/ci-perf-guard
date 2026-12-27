@@ -1,0 +1,33 @@
+{
+  "name": "ci-perf-guard",
+  "version": "0.1.0",
+  "description": "Zero-polling CI/CD performance guard: separates runner queue delay from active execution across repos, with pure-functional evaluation, webhook ingestion, and parameterized Norn coordination libraries.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "ci-perf-guard": "src/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/core.mjs",
+    "./worker": "./src/webhook-worker.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "ci-cd",
+    "github-actions",
+    "performance",
+    "observability",
+    "norn",
+    "xmatrix",
+    "webhooks"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LambdaLabsHQ/ci-perf-guard.git"
+  }
+}

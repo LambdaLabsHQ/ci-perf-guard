@@ -1,0 +1,210 @@
+// Pure Norn 1 parameterized CI/CD performance monitoring library (`norn 1 lib CiPerf`).
+//
+// Zero polling, zero extra runner slots, zero Agent Runs while healthy:
+// - Consumes GitHub `workflow_run.completed` events directly via `Events`.
+// - Separates shared runner queue pressure (`PoolQueue`) from single-repo
+//   active execution regressions (`RepoExec`) and failure streaks (`FailureStreak`).
+// - Evaluates sliding-window medians, low-frequency step regressions, and
+//   consecutive failure streaks in pure `scan` state before waking any Agent.
+
+/** One repository's CI/CD performance contract, placed on a Page as `norn 1 facts CiPerf.target`. */
+pub type target = {
+  /** Full GitHub repository name, e.g. "acme/api". */
+  repo: string,
+  /** Workflow names to track; empty list tracks all completed workflows. */
+  workflows: list<string>,
+  /** Priority tier: "A" (auto-dispatch fixes) or "B" (alert/report only). */
+  tier: string,
+  /** Target active execution P50 budget in seconds (excluding runner queue). */
+  execBudgetSec: int,
+  /** Runner queue delay threshold in seconds that indicates shared pool pressure. */
+  queueBudgetSec: int,
+  /** Minimum successful samples before evaluating P50 budget or step regression. */
+  minSamples: int,
+  /** Sliding window size for recent successful runs. */
+  windowSize: int,
+  /** Step-regression multiplier in percent (e.g. 150 means +50% over prior baseline). */
+  stepFactorPct: int,
+  /** Consecutive default-branch failures before triggering a failure-streak alert. */
+  maxConsecutiveFailures: int,
+  /** Cooldown between optimization runs for the same root-cause key. */
+  cooldown: duration,
+  /** Repository-specific runner/pool repo or hint for routing pool-queue issues. */
+  poolRepo: string,
+  /** Repository-specific troubleshooting hints for the assigned Agent. */
+  notes: string,
+}
+
+/** GitHub `workflow_run.completed` payload fields (additive timing fields optional). */
+pub type workflowRun = {
+  workflow: string,
+  conclusion: string,
+  branch: string,
+  defaultBranch: string,
+  url: string,
+  event: string,
+  wallSec: int,
+  execSec: int,
+  queueSec: int,
+}
+
+pub type poolQueueAlert = { repo: string, workflow: string, queueSec: int, budgetSec: int, url: string }
+pub type repoExecAlert = { repo: string, workflow: string, medianSec: int, budgetSec: int, samples: int, url: string }
+pub type failureStreakAlert = { repo: string, workflow: string, streak: int, url: string }
+
+/** Root-cause-classified CI/CD alert emitted only when thresholds are breached. */
+pub type alert =
+  | PoolQueue(poolQueueAlert)
+  | RepoExec(repoExecAlert)
+  | FailureStreak(failureStreakAlert)
+
+/** Internal sliding-window accumulator held in pure `scan` state. */
+pub type windowState = {
+  recentExec: list<int>,
+  baselineExec: list<int>,
+  failureStreak: int,
+}
+
+pub let initialState: windowState = {
+  recentExec: [],
+  baselineExec: [],
+  failureStreak: 0,
+}
+
+let rec insertAsc = (x: int, xs: list<int>): list<int> =>
+  switch xs {
+  | [] => [x]
+  | [head, ...tail] =>
+    if x <= head { [x, head, ...tail] } else { [head, ...insertAsc(x, tail)] }
+  }
+
+let rec sortAsc = (xs: list<int>): list<int> =>
+  switch xs {
+  | [] => []
+  | [head, ...tail] => insertAsc(head, sortAsc(tail))
+  }
+
+let rec nthInt = (xs: list<int>, idx: int, fallback: int): int =>
+  switch xs {
+  | [] => fallback
+  | [head, ...tail] =>
+    if idx <= 0 { head } else { nthInt(tail, idx - 1, fallback) }
+  }
+
+let rec dropFirst = (xs: list<int>, n: int): list<int> =>
+  if n <= 0 {
+    xs
+  } else {
+    switch xs {
+    | [] => []
+    | [_, ...tail] => dropFirst(tail, n - 1)
+    }
+  }
+
+let appendBounded = (xs: list<int>, value: int, limit: int): list<int> => {
+  let next = List.concat(xs, [value])
+  let overflow = List.length(next) - limit
+  if overflow > 0 { dropFirst(next, overflow) } else { next }
+}
+
+/** Pure nearest-rank median of a non-empty list of seconds; returns 0 on empty input. */
+pub let medianInt = (xs: list<int>): int => {
+  let n = List.length(xs)
+  if n <= 0 {
+    0
+  } else {
+    nthInt(sortAsc(xs), (n - 1) / 2, 0)
+  }
+}
+
+/** Pure: check whether a workflow run belongs to the target's watched workflows. */
+pub let matchesWorkflow = (t: target, workflow: string): bool =>
+  List.length(t.workflows) == 0 || List.includes(t.workflows, workflow)
+
+/**
+ * Pure: fold one completed workflow run into `windowState`, returning
+ * `(nextState, option<alert>)`. Stays silent (`None`) when healthy.
+ */
+pub let stepRun = (t: target, state: windowState, r: workflowRun): (windowState, option<alert>) =>
+  if !matchesWorkflow(t, r.workflow) {
+    (state, None)
+  } else if r.conclusion == "failure" {
+    if r.branch == r.defaultBranch {
+      let streak = state.failureStreak + 1
+      let next = { ...state, failureStreak: streak }
+      if streak >= t.maxConsecutiveFailures {
+        (next, Some(FailureStreak({ repo: t.repo, workflow: r.workflow, streak, url: r.url })))
+      } else {
+        (next, None)
+      }
+    } else {
+      (state, None)
+    }
+  } else if r.conclusion == "success" {
+    let resetStreak = if r.branch == r.defaultBranch { 0 } else { state.failureStreak }
+    let effExec = if r.execSec > 0 { r.execSec } else { r.wallSec }
+    let shouldShift = List.length(state.recentExec) >= t.windowSize
+    let shiftedBaseline = if shouldShift {
+      switch state.recentExec {
+      | [] => state.baselineExec
+      | [oldest, ..._] => appendBounded(state.baselineExec, oldest, t.windowSize * 2)
+      }
+    } else {
+      state.baselineExec
+    }
+    let nextRecent = if effExec > 0 {
+      appendBounded(state.recentExec, effExec, t.windowSize)
+    } else {
+      state.recentExec
+    }
+    let next = { recentExec: nextRecent, baselineExec: shiftedBaseline, failureStreak: resetStreak }
+    let sampleCount = List.length(nextRecent)
+    let med = medianInt(nextRecent)
+    let baseCount = List.length(shiftedBaseline)
+    let baseMed = medianInt(shiftedBaseline)
+
+    if t.queueBudgetSec > 0 && r.queueSec > t.queueBudgetSec {
+      (next, Some(PoolQueue({ repo: t.repo, workflow: r.workflow, queueSec: r.queueSec, budgetSec: t.queueBudgetSec, url: r.url })))
+    } else if sampleCount >= t.minSamples && t.execBudgetSec > 0 && med > t.execBudgetSec {
+      (next, Some(RepoExec({ repo: t.repo, workflow: r.workflow, medianSec: med, budgetSec: t.execBudgetSec, samples: sampleCount, url: r.url })))
+    } else if sampleCount >= t.minSamples && baseCount >= t.minSamples && baseMed > 0 && (med * 100) >= (baseMed * t.stepFactorPct) && (med - baseMed) >= 15 {
+      (next, Some(RepoExec({ repo: t.repo, workflow: r.workflow, medianSec: med, budgetSec: baseMed, samples: sampleCount, url: r.url })))
+    } else {
+      (next, None)
+    }
+  } else {
+    (state, None)
+  }
+
+/** Stable root-cause deduplication key for `forEach(~each=Latest, ~per=...)`. */
+pub let alertKey = (a: alert): string =>
+  switch a {
+  | PoolQueue(_) => "pool:queue"
+  | RepoExec(x) => `repo:exec:${x.repo}:${x.workflow}`
+  | FailureStreak(x) => `repo:fail:${x.repo}:${x.workflow}`
+  }
+
+/** Target repository to route the assigned Agent to (pool issues go to `poolRepo`). */
+pub let dispatchRepo = (t: target, a: alert): string =>
+  switch a {
+  | PoolQueue(_) => if t.poolRepo != "" { t.poolRepo } else { t.repo }
+  | RepoExec(x) => x.repo
+  | FailureStreak(x) => x.repo
+  }
+
+/** Build a concrete, root-cause-scoped task prompt for an Agent Run. */
+pub let taskFor = (t: target, a: alert): string =>
+  switch a {
+  | PoolQueue(x) =>
+    `Shared CI runner queue delay spiked to ${x.queueSec->show}s (threshold ${x.budgetSec->show}s) on ${x.repo} workflow "${x.workflow}" (${x.url}).\n` ++
+    `Inspect runner pool saturation, host fleet-agent enrollment, and label routing without weakening repo tests.\n` ++
+    `Notes: ${t.notes}`
+  | RepoExec(x) =>
+    `Active CI execution P50 on ${x.repo} workflow "${x.workflow}" reached ${x.medianSec->show}s across ${x.samples->show} runs (budget ${x.budgetSec->show}s, latest ${x.url}).\n` ++
+    `Separate queue delay from active execution, identify the single highest-impact build/test/cache bottleneck, fix it via PR with full CI (do not weaken assertions), and update the repo dashboard.\n` ++
+    `Notes: ${t.notes}`
+  | FailureStreak(x) =>
+    `${x.repo} workflow "${x.workflow}" failed ${x.streak->show} consecutive times on the default branch (latest ${x.url}).\n` ++
+    `Read the failing run logs, identify root cause (do not mute tests), land the fix through PR + CI, and verify green.\n` ++
+    `Notes: ${t.notes}`
+  }
