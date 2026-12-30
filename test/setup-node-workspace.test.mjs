@@ -264,4 +264,54 @@ printf 'ok\n' > packages/a/node_modules/pkg/index.js
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("bootstraps pnpm into an empty host cache cleanly under set -e without cleanup trap exit 1", () => {
+    const tmp = makeTempDir("ci-install-pnpm-cold-");
+    const repo = path.join(tmp, "repo");
+    const pnpmCacheDir = path.join(tmp, "empty-pnpm-cache");
+    const fakeBin = path.join(tmp, "fake-bin");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+
+    try {
+      const fakeNpm = path.join(fakeBin, "npm");
+      fs.writeFileSync(
+        fakeNpm,
+        `#!/usr/bin/env bash
+set -euo pipefail
+prefix=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "--prefix" ]; then prefix="\$2"; shift 2; else shift; fi
+done
+mkdir -p "\$prefix/bin"
+cat > "\$prefix/bin/pnpm" <<'PNPM'
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then echo "11.3.0"; exit 0; fi
+mkdir -p node_modules/.pnpm/pkg@1.0.0
+printf 'ok\n' > node_modules/.pnpm/pkg@1.0.0/index.js
+PNPM
+chmod +x "\$prefix/bin/pnpm"
+`,
+        { mode: 0o755 },
+      );
+
+      fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "root", packageManager: "pnpm@11.3.0" }));
+      fs.writeFileSync(path.join(repo, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+
+      runBash(INSTALL_SCRIPT, repo, {
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        PRESERVE_NODE_MODULES: "true",
+        PACKAGE_MANAGER: "pnpm",
+        PNPM_VERSION: "11.3.0",
+        RUNNER_ENV: "self-hosted",
+        CI_PERF_GUARD_PNPM_BIN_DIR: pnpmCacheDir,
+      });
+
+      const nodeMajor = process.versions.node.split(".")[0];
+      assert.equal(fs.existsSync(path.join(pnpmCacheDir, `node${nodeMajor}-pnpm-11.3.0`, "bin", "pnpm")), true);
+      assert.equal(fs.existsSync(path.join(repo, "node_modules/.ci-nm-state")), true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
