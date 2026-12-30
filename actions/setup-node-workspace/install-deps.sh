@@ -48,7 +48,7 @@ ensure_pnpm() {
 
   if [ -x "$pnpm_prefix/bin/pnpm" ] && [ "$("$pnpm_prefix/bin/pnpm" --version 2>/dev/null || true)" = "$want_ver" ]; then
     export PATH="$pnpm_prefix/bin:$PATH"
-    [ -n "${GITHUB_PATH:-}" ] && echo "$pnpm_prefix/bin" >> "$GITHUB_PATH"
+    if [ -n "${GITHUB_PATH:-}" ]; then echo "$pnpm_prefix/bin" >> "$GITHUB_PATH"; fi
     return 0
   fi
 
@@ -58,9 +58,9 @@ ensure_pnpm() {
   held_lock=""
   cleanup_pnpm() {
     rm -f "$log"
-    [ -n "$held_lock" ] && rmdir "$held_lock" 2>/dev/null || true
-    [ -n "$stage_prefix" ] && rm -rf "$stage_prefix"
-    [ -n "$stale_prefix" ] && rm -rf "$stale_prefix"
+    if [ -n "$held_lock" ]; then rmdir "$held_lock" 2>/dev/null || true; fi
+    if [ -n "$stage_prefix" ]; then rm -rf "$stage_prefix"; fi
+    if [ -n "$stale_prefix" ]; then rm -rf "$stale_prefix"; fi
   }
   trap cleanup_pnpm RETURN
 
@@ -115,7 +115,7 @@ ensure_pnpm() {
   fi
 
   export PATH="$publish_prefix/bin:$PATH"
-  [ -n "${GITHUB_PATH:-}" ] && echo "$publish_prefix/bin" >> "$GITHUB_PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then echo "$publish_prefix/bin" >> "$GITHUB_PATH"; fi
 }
 
 if [ "$pm" = "pnpm" ]; then
