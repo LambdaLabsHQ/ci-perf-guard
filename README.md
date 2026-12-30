@@ -28,6 +28,7 @@ Copying per-repo CI budget workflows into every repository breaks down as soon a
 | `norn/ci_perf.norn` | Pure Norn 1 library (`norn 1 lib CiPerf`) with `CiPerf.target`, pure `scan` sliding-window/step/streak evaluator, and root-cause alert routing. |
 | `norn/ci_perf_monitor.norn` | Parameterized Norn 1 program (`norn 1 run ci-perf`) that watches every Page declaring `norn 1 facts CiPerf.target`. |
 | `.github/workflows/ci-perf-reusable.yml` | Optional parameterized GitHub Actions reusable workflow (`workflow_call`) for repos that want an Actions job summary. |
+| `actions/setup-node-workspace/` | Reusable composite GitHub Action for fast, fail-closed `node_modules` preservation on persistent self-hosted runners (npm & pnpm, safe worktree clean, manifest + sentinel verification, clean-wipe recovery). |
 
 ## Quickstart
 
@@ -102,7 +103,7 @@ Add `--jobs` to fetch per-job breakdown (`queueSec` vs `execSec` on the critical
 
 `src/webhook-worker.mjs` exports `{ fetch }` plus `createFetchHandler` and `CiPerfCollector`. Configure secrets `GITHUB_WEBHOOK_SECRET` and `READ_TOKEN`, point your GitHub App / org webhook (`workflow_run`, `workflow_job`) at `POST /webhook/github`, push targets to `POST /targets`, and read `GET /report?format=md`.
 
-### 5. Optional GitHub Reusable Workflow
+### 5. Optional GitHub Reusable Workflow & Node Workspace Action
 
 ```yaml
 jobs:
@@ -112,6 +113,15 @@ jobs:
       workflow-name: CI
       exec-budget-sec: 60
       queue-budget-sec: 180
+```
+
+To eliminate repeated cold `npm ci` / `pnpm install` across persistent self-hosted runners while keeping worktrees fail-closed clean:
+
+```yaml
+steps:
+  - uses: LambdaLabsHQ/ci-perf-guard/actions/setup-node-workspace@main
+    with:
+      node-version: "22"
 ```
 
 ## License
