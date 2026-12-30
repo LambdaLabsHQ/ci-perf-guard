@@ -1,0 +1,133 @@
+name: Setup Node Workspace (Preserve node_modules)
+description: >-
+  Fast, fail-closed Node.js workspace setup for persistent self-hosted and
+  GitHub-hosted runners. Preserves verified node_modules across runs on
+  self-hosted runners while scrubbing untracked build artifacts and mutable
+  tool caches, eliminating repeated cold npm/pnpm installs.
+
+inputs:
+  node-version:
+    description: Node.js version passed to actions/setup-node (e.g. "22", "24", "22.23.4").
+    required: true
+  package-manager:
+    description: Package manager to use ("auto", "npm", or "pnpm").
+    required: false
+    default: "auto"
+  pnpm-version:
+    description: >-
+      Pinned pnpm version when using pnpm. When empty, reads "packageManager"
+      from package.json or falls back to "11.3.0".
+    required: false
+    default: ""
+  preserve-node-modules:
+    description: >-
+      Whether to preserve verified node_modules on persistent runners ("auto",
+      "true", or "false"). "auto" enables preservation on self-hosted Linux and
+      macOS runners and disables it on GitHub-hosted and Windows runners.
+    required: false
+    default: "auto"
+  workspace-globs:
+    description: >-
+      Optional space-separated workspace parent globs (e.g. "apps/* packages/*").
+      When empty, auto-discovers workspaces from pnpm-workspace.yaml or package.json.
+    required: false
+    default: ""
+  checkout:
+    description: >-
+      Run actions/checkout@v4 with clean: false when preserving node_modules,
+      then scrub all non-node_modules untracked files via clean-worktree.sh.
+    required: false
+    default: "true"
+  ref:
+    description: Optional git ref passed to actions/checkout when checkout is true.
+    required: false
+    default: ""
+  fetch-depth:
+    description: Optional fetch-depth passed to actions/checkout when checkout is true.
+    required: false
+    default: "1"
+  install-deps:
+    description: Whether to install/verify workspace dependencies.
+    required: false
+    default: "true"
+  npm-install-cmd:
+    description: >-
+      Override npm install subcommand ("ci" or "install"). Defaults to "ci"
+      when package-lock.json or npm-shrinkwrap.json exists, else "install".
+    required: false
+    default: ""
+  extra-cache-key:
+    description: >-
+      Optional extra fingerprint salt (e.g. "HUSKY=0") included in the
+      fail-closed node_modules state hash.
+    required: false
+    default: ""
+
+outputs:
+  preserve-enabled:
+    description: Whether node_modules preservation was active for this job ("true" or "false").
+    value: ${{ steps.mode.outputs.preserve }}
+  package-manager:
+    description: Resolved package manager ("npm" or "pnpm").
+    value: ${{ steps.install.outputs.package-manager }}
+  cache-hit:
+    description: Whether preserved node_modules matched and install was skipped ("true" or "false").
+    value: ${{ steps.install.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve preservation mode
+      id: mode
+      shell: bash
+      env:
+        INPUT_PRESERVE: ${{ inputs.preserve-node-modules }}
+        RUNNER_ENV: ${{ runner.environment }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+      run: |
+        set -euo pipefail
+        preserve="false"
+        if [ "$INPUT_PRESERVE" = "true" ]; then
+          preserve="true"
+        elif [ "$INPUT_PRESERVE" = "auto" ]; then
+          if [ "${RUNNER_ENV:-}" != "github-hosted" ] && [ "${RUNNER_OS_NAME:-}" != "Windows" ]; then
+            preserve="true"
+          fi
+        fi
+        echo "preserve=$preserve" >> "$GITHUB_OUTPUT"
+
+    - name: Checkout repository
+      if: inputs.checkout == 'true'
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.ref }}
+        fetch-depth: ${{ inputs.fetch-depth }}
+        clean: ${{ steps.mode.outputs.preserve != 'true' }}
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v6
+      with:
+        node-version: ${{ inputs.node-version }}
+        package-manager-cache: false
+
+    - name: Clean worktree (preserving verified node_modules)
+      if: inputs.checkout == 'true' && runner.os != 'Windows'
+      shell: bash
+      env:
+        PRESERVE_NODE_MODULES: ${{ steps.mode.outputs.preserve }}
+        WORKSPACE_GLOBS: ${{ inputs.workspace-globs }}
+      run: bash "${{ github.action_path }}/clean-worktree.sh"
+
+    - name: Verify or install dependencies
+      id: install
+      if: inputs.install-deps == 'true'
+      shell: bash
+      env:
+        PRESERVE_NODE_MODULES: ${{ steps.mode.outputs.preserve }}
+        PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        PNPM_VERSION: ${{ inputs.pnpm-version }}
+        WORKSPACE_GLOBS: ${{ inputs.workspace-globs }}
+        NPM_INSTALL_CMD: ${{ inputs.npm-install-cmd }}
+        EXTRA_CACHE_KEY: ${{ inputs.extra-cache-key }}
+        RUNNER_ENV: ${{ runner.environment }}
+      run: bash "${{ github.action_path }}/install-deps.sh"
